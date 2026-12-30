@@ -307,6 +307,9 @@ private:
         const QueryTreeNodes & lambda_arguments,
         IdentifierResolveScope & scope);
 
+    std::optional<ProjectionNames> resolveConditionalFunctionArgumentsInOrder(
+        QueryTreeNodePtr & node, IdentifierResolveScope & scope, bool allow_niladic_functions);
+
     ProjectionNames resolveFunction(QueryTreeNodePtr & function_node, IdentifierResolveScope & scope, bool allow_niladic_functions = true);
 
     ProjectionNames resolveExpressionNode(

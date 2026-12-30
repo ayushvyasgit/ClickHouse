@@ -948,6 +948,43 @@ void validateLambdaArgumentNames(const LambdaNode & lambda, const IdentifierReso
 }
 }
 
+/// A non-correlated `EXISTS` is folded into a constant when a query is executed, but not when it is only analyzed,
+/// e.g. by `CREATE MATERIALIZED VIEW`. Checks if the node is constant only because of that: `NOT EXISTS (...)` is,
+/// but `EXISTS (...) AND 0` is not, because it is folded by the only-analyze mode as well.
+static bool isConstantOnlyDuringExecution(const QueryTreeNodePtr & node)
+{
+    checkStackSize();
+
+    const auto * constant_node = node->as<ConstantNode>();
+    if (!constant_node || !constant_node->hasSourceExpression())
+        return false;
+
+    const auto * function_node = constant_node->getSourceExpression()->as<FunctionNode>();
+    if (!function_node)
+        return false;
+
+    if (function_node->getFunctionName() == "exists")
+        return true;
+
+    const auto function = function_node->getFunction();
+    if (!function)
+        return false;
+
+    const auto & arguments = function_node->getArguments().getNodes();
+    auto argument_columns = function_node->getArgumentColumns();
+    bool has_non_constant_argument = false;
+    for (size_t i = 0; i < arguments.size(); ++i)
+    {
+        if (isConstantOnlyDuringExecution(arguments[i]))
+        {
+            argument_columns[i].column = nullptr;
+            has_non_constant_argument = true;
+        }
+    }
+
+    return has_non_constant_argument && !function->getConstantResultForNonConstArguments(argument_columns, function->getResultType());
+}
+
 /// Checks if node is a NULL constant
 static bool isNullConstant(const QueryTreeNodePtr & node)
 {
@@ -1632,6 +1669,91 @@ ProjectionName QueryAnalyzer::calculateInlinedCallProjectionName(
     return calculateFunctionProjectionName(call_node, {}, arguments_projection_names);
 }
 
+/** Resolve the arguments of `if` or `multiIf` from left to right, each of them once.
+  *
+  * Used when a condition is constant only during execution (see `isConstantOnlyDuringExecution`). The only-analyze mode sees
+  * a non-constant condition there and resolves the arguments in this order, so the `_subquery_N` numbers in the projection
+  * name are the same in both modes. An insert into a materialized view relies on it: it matches columns by name.
+  *
+  * The resolved arguments are stored in the function node, so resolving them again does not consume `_subquery_N` numbers.
+  *
+  * An unreachable argument can be invalid. In this case the function node is replaced with the reachable branch,
+  * and the projection names of the branch are returned. Otherwise the caller continues with the resolved arguments.
+  */
+std::optional<ProjectionNames> QueryAnalyzer::resolveConditionalFunctionArgumentsInOrder(
+    QueryTreeNodePtr & node, IdentifierResolveScope & scope, bool allow_niladic_functions)
+{
+    /// Keeps the arguments alive when `node` is replaced.
+    const auto function_node = std::static_pointer_cast<FunctionNode>(node);
+    auto & arguments = function_node->getArguments().getNodes();
+    const size_t else_index = arguments.size() - 1;
+
+    auto resolve_argument = [&](size_t index)
+    {
+        auto argument = arguments[index];
+        auto projection_names = resolveExpressionNode(argument,
+            scope,
+            false /*allow_lambda_expression*/,
+            false /*allow_table_expression*/,
+            false /*ignore_alias*/,
+            allow_niladic_functions);
+        arguments[index] = std::move(argument);
+        return projection_names;
+    };
+
+    std::optional<size_t> reachable_index;
+    ProjectionNames reachable_projection_names;
+    std::exception_ptr unreachable_argument_exception;
+
+    for (size_t i = 0; i <= else_index; ++i)
+    {
+        const bool is_condition = i != else_index && i % 2 == 0;
+
+        if (is_condition && !reachable_index)
+        {
+            resolve_argument(i);
+
+            const auto constant_condition = tryExtractConstantFromConditionNode(arguments[i]);
+            if (!constant_condition)
+            {
+                /// The branch is not known, so every argument has to be valid. The caller resolves the rest of them.
+                if (unreachable_argument_exception)
+                    std::rethrow_exception(unreachable_argument_exception);
+                return {};
+            }
+
+            if (*constant_condition)
+                reachable_index = i + 1;
+        }
+        else if (i == reachable_index || (i == else_index && !reachable_index))
+        {
+            reachable_index = i;
+            reachable_projection_names = resolve_argument(i);
+        }
+        else
+        {
+            try
+            {
+                resolve_argument(i);
+            }
+            catch (const Exception & e)
+            {
+                /// It is an access violation, it must not be hidden, see `resolveFunction`.
+                if (e.code() == ErrorCodes::SEMI_ANTI_JOIN_COLUMN_ACCESS_DENIED)
+                    throw;
+                if (!unreachable_argument_exception)
+                    unreachable_argument_exception = std::current_exception();
+            }
+        }
+    }
+
+    if (!unreachable_argument_exception)
+        return {};
+
+    node = arguments[*reachable_index];
+    return reachable_projection_names;
+}
+
 /** Resolve function node in scope.
   * During function node resolve, function node can be replaced with another expression (if it match lambda or sql user defined function),
   * with constant (if it allow constant folding), or with expression list. It is caller responsibility to handle such cases appropriately.
@@ -2010,7 +2132,12 @@ ProjectionNames QueryAnalyzer::resolveFunction(QueryTreeNodePtr & node, Identifi
 
         auto constant_condition = tryExtractConstantFromConditionNode(if_function_condition);
 
-        if (constant_condition.has_value() && if_function_arguments.size() == 3)
+        if (constant_condition.has_value() && if_function_arguments.size() == 3 && isConstantOnlyDuringExecution(if_function_condition))
+        {
+            if (auto result_projection_names = resolveConditionalFunctionArgumentsInOrder(node, scope, allow_niladic_functions))
+                return *result_projection_names;
+        }
+        else if (constant_condition.has_value() && if_function_arguments.size() == 3)
         {
             QueryTreeNodePtr constant_if_result_node;
             QueryTreeNodePtr possibly_invalid_argument_node;
@@ -2104,6 +2231,16 @@ ProjectionNames QueryAnalyzer::resolveFunction(QueryTreeNodePtr & node, Identifi
                 auto constant_condition = tryExtractConstantFromConditionNode(cond_node);
                 if (!constant_condition.has_value())
                 {
+                    stopped_on_nonconstant = true;
+                    break;
+                }
+
+                if (isConstantOnlyDuringExecution(cond_node))
+                {
+                    if (auto result_projection_names = resolveConditionalFunctionArgumentsInOrder(node, scope, allow_niladic_functions))
+                        return *result_projection_names;
+
+                    /// All arguments are resolved, or the branch is not known. In both cases there is nothing to fold here.
                     stopped_on_nonconstant = true;
                     break;
                 }
