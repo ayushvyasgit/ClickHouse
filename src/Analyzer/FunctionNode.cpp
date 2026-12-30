@@ -22,6 +22,7 @@
 #include <Analyzer/ConstantNode.h>
 #include <Analyzer/IdentifierNode.h>
 #include <Analyzer/Resolve/FunctionCompositionRewrite.h>
+#include <Analyzer/ScalarSubquery.h>
 
 namespace DB
 {
@@ -73,6 +74,9 @@ ColumnsWithTypeAndName FunctionNode::getArgumentColumns() const
                 argument_column.column = ColumnConst::create(ColumnSet::create(1, empty_set), 1);
             }
         }
+        else if (isDeferredScalarSubquery(*this))
+            /// A subquery that is not correlated has no type as an expression.
+            argument_column.type = getArgumentTypes().at(i);
         else
             argument_column.type = argument->getResultType();
 
@@ -250,6 +254,10 @@ QueryTreeNodePtr FunctionNode::cloneImpl() const
 
 ASTPtr FunctionNode::toASTImpl(const ConvertToASTOptions & options) const
 {
+    /// The function is internal, and the query has only the subquery.
+    if (isDeferredScalarSubquery(*this))
+        return getArguments().getNodes().at(0)->toAST(options);
+
     auto function_ast = make_intrusive<ASTFunction>();
 
     function_ast->name = function_name;

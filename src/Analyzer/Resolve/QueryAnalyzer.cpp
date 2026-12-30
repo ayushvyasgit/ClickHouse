@@ -9250,13 +9250,12 @@ void QueryAnalyzer::resolveUnion(const QueryTreeNodePtr & union_node, Identifier
             }
 
             /// Scalar subqueries and `EXISTS` reading these tables cannot be folded during analysis.
-            size_t previous_keyed_recursive_cte_tables_size = keyed_recursive_cte_tables_in_resolve_process.size();
-            SCOPE_EXIT({ keyed_recursive_cte_tables_in_resolve_process.resize(previous_keyed_recursive_cte_tables_size); });
-            if (settled_table_storage)
-            {
-                keyed_recursive_cte_tables_in_resolve_process.emplace_back(temporary_table_storage, union_node_typed.getCTEName());
-                keyed_recursive_cte_tables_in_resolve_process.emplace_back(settled_table_storage, union_node_typed.getCTEName() + "_settled");
-            }
+            const size_t previous_recursive_cte_tables_size = recursive_cte_tables_in_resolve_process.size();
+            SCOPE_EXIT({ recursive_cte_tables_in_resolve_process.resize(previous_recursive_cte_tables_size); });
+            const bool is_keyed = settled_table_storage != nullptr;
+            recursive_cte_tables_in_resolve_process.push_back({temporary_table_storage, union_node_typed.getCTEName(), is_keyed});
+            if (is_keyed)
+                recursive_cte_tables_in_resolve_process.push_back({settled_table_storage, union_node_typed.getCTEName() + "_settled", is_keyed});
 
             for (size_t i = 1; i < queries_nodes.size(); ++i)
             {

@@ -82,6 +82,7 @@
 #include <Analyzer/UnionNode.h>
 
 #include <Analyzer/Resolve/IdentifierResolveScope.h>
+#include <Analyzer/ScalarSubquery.h>
 
 #include <algorithm>
 #include <ranges>
@@ -1141,6 +1142,10 @@ void rerunFunctionResolve(FunctionNode * function_node, ContextPtr context)
         /// The FunctionNode already carries the correct return type and implementation from the original
         /// resolution, so no re-resolution is needed — same rationale as 'grouping' above.
         if (name == "exists")
+            return;
+
+        /// It is not in `FunctionFactory` either, and its type does not depend on the other nodes.
+        if (isDeferredScalarSubquery(*function_node))
             return;
 
         /// An executable user defined function can have parameters.

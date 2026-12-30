@@ -2261,8 +2261,15 @@ ProjectionNames QueryAnalyzer::resolveFunction(QueryTreeNodePtr & node, Identifi
                     && !UserDefinedExecutableFunctionFactory::has(name, scope.context);
             };
 
+            /// The working table of a recursive CTE is empty during the analysis, while the IN set is built in every step.
+            const bool reads_recursive_cte_table = std::ranges::any_of(recursive_cte_tables_in_resolve_process, [&](const auto & table)
+            {
+                return !table.is_keyed && isStorageUsedInTree(table.storage, new_exists_argument.get());
+            });
+
             /// Under a local outer `LIMIT 0` the IN set is never built, while the scalar subquery would run during analysis.
-            if (only_analyze || !scope.context->getSettingsRef()[Setting::execute_exists_as_scalar_subquery]
+            if (only_analyze || reads_recursive_cte_table
+                || !scope.context->getSettingsRef()[Setting::execute_exists_as_scalar_subquery]
                 || isExistsResultDiscardedByLimitZero(scope, function_node_ptr.get(), is_builtin_function))
             {
                 /// Rewrite EXISTS (subquery) into 1 IN (SELECT 1 FROM (subquery) LIMIT 1).

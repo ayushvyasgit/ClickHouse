@@ -20,6 +20,7 @@
 #include <Interpreters/QueryExecutionCounters.h>
 
 #include <Analyzer/QueryNode.h>
+#include <Analyzer/ScalarSubquery.h>
 #include <Analyzer/UnionNode.h>
 #include <Analyzer/TableNode.h>
 
@@ -163,6 +164,7 @@ public:
         recursive_query_context = recursive_query->as<QueryNode>() ? recursive_query->as<QueryNode &>().getMutableContext() :
             recursive_query->as<UnionNode &>().getMutableContext();
         disablePreparedSetsCache(recursive_query.get());
+        has_deferred_scalar_subqueries = hasDeferredScalarSubqueries(recursive_query);
 
         const auto & recursive_query_projection_columns = recursive_query->as<QueryNode>() ? recursive_query->as<QueryNode &>().getProjectionColumns() :
             recursive_query->as<UnionNode &>().computeProjectionColumns();
@@ -272,15 +274,24 @@ private:
                 recursive_cte_union_node->formatASTForErrorMessage());
 
         const bool is_recursive_member = recursive_step > 0;
-        auto & query_to_execute = is_recursive_member ? recursive_query : non_recursive_query;
+        auto query_to_execute = is_recursive_member ? recursive_query : non_recursive_query;
         ++recursive_step;
 
         SelectQueryOptions select_query_options(QueryProcessingStage::Complete, /*subquery_depth_=*/1);
 
         const auto & recursive_table_name = recursive_cte_union_node->as<UnionNode &>().getCTEName();
-        recursive_query_context->addOrUpdateExternalTable(recursive_table_name, working_temporary_table_holder);
+        TemporaryTablesMapping external_tables{{recursive_table_name, working_temporary_table_holder}};
         if (keyed && settled_temporary_table_holder)
-            recursive_query_context->addOrUpdateExternalTable(recursive_table_name + "_settled", settled_temporary_table_holder);
+            external_tables.emplace(recursive_table_name + "_settled", settled_temporary_table_holder);
+        for (const auto & [table_name, table_holder] : external_tables)
+            recursive_query_context->addOrUpdateExternalTable(table_name, table_holder);
+
+        if (is_recursive_member && has_deferred_scalar_subqueries)
+        {
+            /// The joins of the subqueries are counted once as well, see below.
+            QueryExecutionCounters::RepeatedPipelineBuildScope repeated_build_scope(repeated_build_scope_name + "_scalar_subqueries");
+            query_to_execute = evaluateDeferredScalarSubqueries(query_to_execute, external_tables);
+        }
 
         auto interpreter = std::make_unique<InterpreterSelectQueryAnalyzer>(query_to_execute, recursive_query_context, select_query_options);
 
@@ -710,6 +721,9 @@ private:
     QueryTreeNodePtr non_recursive_query;
     QueryTreeNodePtr recursive_query;
     String repeated_build_scope_name;
+
+    /// The recursive query has scalar subqueries that read the working table, and they are evaluated in each step.
+    bool has_deferred_scalar_subqueries = false;
 
     ContextMutablePtr recursive_query_context;
 
