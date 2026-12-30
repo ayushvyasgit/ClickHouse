@@ -1466,6 +1466,14 @@ static std::optional<CommonExpressionExtractionResult> tryExtractCommonExpressio
         disjunct_sets.emplace_back(std::move(disjunct_set));
     }
 
+    /// Positions of the disjuncts that contain an expression, in ascending order.
+    QueryTreeNodePtrWithLocalHashMap<VectorWithMemoryTracking<size_t>> disjuncts_with_expression;
+    for (size_t i = 0; i < disjunct_sets.size(); ++i)
+    {
+        for (const auto & elem : disjunct_sets[i])
+            disjuncts_with_expression[elem].push_back(i);
+    }
+
     std::vector<bool> should_keep(disjuncts.size(), true);
     size_t removed = 0;
 
@@ -1475,7 +1483,19 @@ static std::optional<CommonExpressionExtractionResult> tryExtractCommonExpressio
             continue;
 
         const auto & current_set = disjunct_sets[i];
-        for (size_t j = 0; j < disjuncts.size(); ++j)
+        chassert(!current_set.empty());
+
+        /// A superset of the current set contains each of its expressions, so it is enough to look at the disjuncts
+        /// with the rarest one. Comparing all pairs of disjuncts would be too slow for a chain of many thousands of them.
+        const VectorWithMemoryTracking<size_t> * candidates = nullptr;
+        for (const auto & elem : current_set)
+        {
+            const auto & disjuncts_with_elem = disjuncts_with_expression.at(elem);
+            if (!candidates || disjuncts_with_elem.size() < candidates->size())
+                candidates = &disjuncts_with_elem;
+        }
+
+        for (size_t j : *candidates)
         {
             if (i == j || !should_keep[j])
                 continue;
